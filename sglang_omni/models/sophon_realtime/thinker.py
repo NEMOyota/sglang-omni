@@ -171,39 +171,47 @@ class DuplexJevForConditionalGeneration(nn.Module):
         """Audio-token embeddings of one clip's chunks, token_lengths[i] for chunk i."""
         tower = self.audio_tower
         device = next(tower.parameters()).device
-        mel_lengths_tensor = torch.tensor(mel_lengths, dtype=torch.long, device=device)
-        packed_mel = torch.cat(
-            [features[i, :, :frames] for i, frames in enumerate(mel_lengths)], dim=-1
-        ).to(device=device, dtype=tower.dtype)
+        # note (NEMOyota): Splitting on the original lengths avoids waiting for a device-to-host copy.
+        host_mel_lengths = torch.tensor(mel_lengths, dtype=torch.long, device="cpu")
+        if len(mel_lengths) == 1:
+            packed_mel = features[0, :, : mel_lengths[0]]
+        else:
+            packed_mel = torch.cat(
+                [features[i, :, :frames] for i, frames in enumerate(mel_lengths)],
+                dim=-1,
+            )
         hidden_states = tower(
-            packed_mel, feature_lens=mel_lengths_tensor
+            packed_mel.to(device=device, dtype=tower.dtype),
+            feature_lens=host_mel_lengths.to(device=device, non_blocking=True),
         ).last_hidden_state
         # note (BKtensor): the eager encoder keeps a batch dimension of one
         hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
         encoder_frames = encoder_output_lengths(
-            mel_lengths_tensor.cpu(), 2 * tower.n_window
+            host_mel_lengths, 2 * tower.n_window
         ).tolist()
         embeddings: list[torch.Tensor] = []
         for chunk_frames, chunk_tokens in zip(
-            hidden_states.split(encoder_frames, dim=0), token_lengths
+            hidden_states.split(encoder_frames, dim=0), token_lengths, strict=True
         ):
             chunk_embeddings = self.multi_modal_projector(chunk_frames)
-            missing_tokens = max(0, chunk_tokens - chunk_embeddings.shape[0])
-            chunk_embeddings = F.pad(chunk_embeddings, (0, 0, 0, missing_tokens))
+            missing_tokens = chunk_tokens - chunk_embeddings.shape[0]
+            if missing_tokens > 0:
+                chunk_embeddings = F.pad(chunk_embeddings, (0, 0, 0, missing_tokens))
+            else:
+                pass
             embeddings.append(chunk_embeddings[:chunk_tokens])
-        return torch.cat(embeddings)
+        return embeddings[0] if len(embeddings) == 1 else torch.cat(embeddings)
 
     def get_audio_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        return torch.cat(
-            [
-                self.embed_audio_chunks(
-                    item.feature,
-                    item.model_specific_data["mel_lengths"],
-                    item.model_specific_data["token_lengths"],
-                )
-                for item in items
-            ]
-        )
+        embeddings = [
+            self.embed_audio_chunks(
+                item.feature,
+                item.model_specific_data["mel_lengths"],
+                item.model_specific_data["token_lengths"],
+            )
+            for item in items
+        ]
+        return embeddings[0] if len(embeddings) == 1 else torch.cat(embeddings)
 
     @property
     def lm_head(self) -> ParallelLMHead:

@@ -11,6 +11,7 @@ import pytest
 import soundfile
 import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 from transformers import WhisperFeatureExtractor
 
 from sglang_omni.models.sophon_realtime.model_runner import (
@@ -19,8 +20,10 @@ from sglang_omni.models.sophon_realtime.model_runner import (
 )
 from sglang_omni.models.sophon_realtime.processing import (
     CHUNK_MEL_FRAMES,
+    ENCODER_WINDOW_MEL_FRAMES,
     INPUT_SAMPLE_RATE_HZ,
     DuplexJevAudioProcessor,
+    encoder_output_lengths,
 )
 from sglang_omni.models.sophon_realtime.request_builders import (
     SophonThinkerRequestBuilder,
@@ -35,6 +38,7 @@ from sglang_omni.models.sophon_realtime.routing import (
     stream_targets,
     terminal_stages,
 )
+from sglang_omni.models.sophon_realtime.thinker import DuplexJevForConditionalGeneration
 from sglang_omni.proto.request import OmniRequest, StagePayload
 
 IM_END = 151645
@@ -144,6 +148,8 @@ def test_conversation_hears_each_clip_where_it_was_said() -> None:
         audio_processor()(np.zeros(int(seconds * INPUT_SAMPLE_RATE_HZ))).num_tokens
         for seconds in (1.2, 0.7, 2.5)
     ]
+    for item in request.req.multimodal_inputs.mm_items:
+        assert item.feature.shape[-1] == item.model_specific_data["mel_lengths"][0]
     assert request.req.extra_key is None
     assert not request.is_turn_question
 
@@ -250,6 +256,9 @@ def test_padding_a_clip_to_whole_tokens_changes_nothing() -> None:
     padded = processor(processor.pad_to_whole_tokens(clip))
     assert chunks.token_lengths == padded.token_lengths
     assert torch.equal(chunks.features, padded.features)
+    assert chunks.features.shape == (1, 128, chunks.mel_lengths[0])
+    assert chunks.features.is_contiguous()
+    assert chunks.features.untyped_storage().nbytes() == chunks.features.nbytes
 
 
 def test_a_long_clip_is_cut_into_thirty_second_chunks() -> None:
@@ -257,6 +266,69 @@ def test_a_long_clip_is_cut_into_thirty_second_chunks() -> None:
     assert chunks.features.shape == (2, 128, CHUNK_MEL_FRAMES)
     assert chunks.mel_lengths[0] == CHUNK_MEL_FRAMES
     assert 0 < chunks.mel_lengths[1] < CHUNK_MEL_FRAMES
+    assert torch.count_nonzero(chunks.features[1, :, chunks.mel_lengths[1] :]) == 0
+
+
+class FrameEncoder(torch.nn.Module):
+    """Carry the input frame markers across a variable-length encoder split."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.n_window: int = ENCODER_WINDOW_MEL_FRAMES // 2
+        self.dtype: torch.dtype = torch.float32
+        self.anchor: torch.nn.Parameter = torch.nn.Parameter(torch.ones(1))
+
+    def forward(
+        self, features: torch.Tensor, feature_lens: torch.Tensor
+    ) -> SimpleNamespace:
+        frame_counts = encoder_output_lengths(feature_lens, 2 * self.n_window).tolist()
+        encoded = [
+            chunk[:, :count].T
+            for chunk, count in zip(
+                features.split(feature_lens.tolist(), dim=-1), frame_counts, strict=True
+            )
+        ]
+        return SimpleNamespace(last_hidden_state=torch.cat(encoded).unsqueeze(0))
+
+
+@pytest.mark.parametrize("mel_lengths", [[16], [96], [112], [CHUNK_MEL_FRAMES, 64]])
+def test_audio_projection_preserves_token_boundaries(mel_lengths: list[int]) -> None:
+    model = DuplexJevForConditionalGeneration.__new__(DuplexJevForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.audio_tower = FrameEncoder()
+    model.multi_modal_projector = torch.nn.Identity()
+    source = torch.full((len(mel_lengths), 2, max(mel_lengths)), float("nan"))
+    for index, frames in enumerate(mel_lengths):
+        source[index, :, :frames] = torch.arange(frames) + index * 10000
+    expected: list[torch.Tensor] = []
+    clips: list[MultimodalDataItem] = []
+    frame_counts = encoder_output_lengths(
+        torch.tensor(mel_lengths), ENCODER_WINDOW_MEL_FRAMES
+    ).tolist()
+    for token_adjustment in (-1, 0, 1):
+        token_lengths = [count + token_adjustment for count in frame_counts]
+        clips.append(
+            MultimodalDataItem(
+                modality=Modality.AUDIO,
+                feature=source,
+                model_specific_data={
+                    "mel_lengths": mel_lengths,
+                    "token_lengths": token_lengths,
+                },
+            )
+        )
+        for index, (count, target) in enumerate(
+            zip(frame_counts, token_lengths, strict=True)
+        ):
+            rows = source[index, :, :count].T
+            expected.append(
+                torch.nn.functional.pad(rows, (0, 0, 0, max(0, target - count)))[
+                    :target
+                ]
+            )
+    first = model.get_audio_feature(clips[:1])
+    assert torch.equal(first, torch.cat(expected[: len(mel_lengths)]))
+    assert torch.equal(model.get_audio_feature(clips), torch.cat(expected))
 
 
 def test_a_turn_question_cut_by_chunked_prefill_reads_its_last_chunk() -> None:

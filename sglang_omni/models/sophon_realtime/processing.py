@@ -34,7 +34,7 @@ def encoder_output_lengths(
 
 @dataclass(kw_only=True)
 class AudioChunks:
-    """One clip as encoder chunks of CHUNK_MEL_FRAMES mel frames, each with its valid mel frames and its audio tokens."""
+    """Chunks of one clip with their valid mel and token counts. Only the tail of a multi-chunk clip needs padding to the common width."""
 
     features: torch.Tensor
     mel_lengths: list[int]
@@ -79,14 +79,20 @@ class DuplexJevAudioProcessor:
         )
         mel = torch.as_tensor(features.input_features)[0]
         mel_frames = int(torch.as_tensor(features.attention_mask)[0].sum())
+        # note (NEMOyota): Each clip is stacked separately, so a single chunk needs no padding to match other clips.
+        chunk_width_frames = min(mel_frames, CHUNK_MEL_FRAMES)
         chunks: list[torch.Tensor] = []
         mel_lengths: list[int] = []
         for start in range(0, mel_frames, CHUNK_MEL_FRAMES):
-            chunk = mel[:, start : start + CHUNK_MEL_FRAMES]
-            chunks.append(
-                torch.nn.functional.pad(chunk, (0, CHUNK_MEL_FRAMES - chunk.shape[-1]))
-            )
-            mel_lengths.append(min(mel_frames - start, CHUNK_MEL_FRAMES))
+            chunk = mel[:, start : min(start + CHUNK_MEL_FRAMES, mel_frames)]
+            mel_lengths.append(chunk.shape[-1])
+            if chunk.shape[-1] < chunk_width_frames:
+                chunk = torch.nn.functional.pad(
+                    chunk, (0, chunk_width_frames - chunk.shape[-1])
+                )
+            else:
+                pass
+            chunks.append(chunk)
         lengths = torch.tensor(mel_lengths)
         if self.full_length:
             token_lengths = torch.ceil(
