@@ -2,6 +2,8 @@
 """Every response of a Sophon-Realtime v2 session ends with a terminal event: a say as a reply does, when the user stops it, the client cancels it or the talker fails; a call closes its response however soon the result comes; input_audio_buffer.clear drops the turn not yet taken."""
 
 import asyncio
+from collections.abc import AsyncIterator
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -14,11 +16,17 @@ from sglang_omni.models.sophon_realtime_v2.session import (
     SophonV2Session,
     session_capabilities,
 )
+from sglang_omni.models.sophon_realtime_v2.turn import Record
+from sglang_omni.serve.realtime.control import ControlEvent, Drained, UnitCompleted
 from sglang_omni.serve.realtime.output import (
+    AudioDelta,
+    AudioFinished,
     FunctionCallFinished,
+    OutputEvent,
     PlaybackControl,
     ResponseFinished,
     ResponseStarted,
+    ResponseStatus,
     TextDelta,
 )
 from sglang_omni.serve.realtime.runtime import SessionRuntime
@@ -342,3 +350,196 @@ def test_the_runtime_interrupts_a_stopped_say_when_the_client_asks_for_control()
 
     session_id, controls = asyncio.run(run())
     assert controls == [PlaybackControl(f"resp-{session_id}-1", "interrupt")]
+
+
+@pytest.mark.parametrize(
+    "tail_samples, status, reason",
+    [
+        (0, "completed", "stop"),
+        (157, "completed", "stop"),
+        (UNIT_SAMPLES, "completed", "stop"),
+        (157, "cancelled", "client_cancelled"),
+        (157, "failed", "error"),
+    ],
+)
+def test_input_end_acknowledges_audio_then_finishes_the_reply_before_drain(
+    tail_samples: int, status: ResponseStatus, reason: str
+) -> None:
+    """Closing on drained used to cut off a reply still waiting for the talker."""
+
+    class GatedBrain(Brain):
+        def __init__(self) -> None:
+            super().__init__(seconds=0.1, fail_after=0 if status == "failed" else None)
+            self.speaking: asyncio.Event = asyncio.Event()
+            self.release: asyncio.Event = asyncio.Event()
+
+        async def say(
+            self, text: str, voice: str, language: str
+        ) -> AsyncIterator[np.ndarray]:
+            self.speaking.set()
+            await self.release.wait()
+            async for samples in super().say(text, voice, language):
+                yield samples
+
+    async def run() -> None:
+        brain = GatedBrain()
+        session = SophonV2Session(brain, SophonV2Options(), SophonV2Prompts())
+        runtime = SessionRuntime(
+            "sophon-realtime-v2",
+            session_capabilities(SophonV2Options(), ("chelsie",), False),
+            lambda: session,
+            RuntimeLimits(),
+        )
+        runtime.start()
+        try:
+            await runtime.update({"instructions": "Be brief."}, "open")
+            record: Record = {"released": True}
+            session.policy.reply = record
+            session.begin(record, voice(0.4), "")
+            await brain.speaking.wait()
+            if tail_samples:
+                await runtime.append(bytes(2 * tail_samples), 0, None, "audio")
+            else:
+                pass
+            await runtime.end("end")
+            events: list[ControlEvent | OutputEvent] = []
+            async for envelope in runtime.outputs():
+                event = envelope.event
+                events.append(event)
+                if isinstance(event, UnitCompleted):
+                    assert envelope.unit is not None
+                    assert envelope.unit.real_samples == tail_samples > 0
+                    assert not brain.release.is_set()
+                    if status == "cancelled":
+                        await runtime.cancel()
+                    else:
+                        brain.release.set()
+                elif not tail_samples and isinstance(event, ResponseStarted):
+                    brain.release.set()
+                elif isinstance(event, Drained):
+                    assert event.discarded_ms == 0
+                    assert event.client_event_id == "end"
+                    break
+                else:
+                    pass
+            receipts = [event for event in events if isinstance(event, UnitCompleted)]
+            assert len(receipts) == int(tail_samples > 0)
+            terminals = [
+                event for event in events if isinstance(event, ResponseFinished)
+            ]
+            assert [(event.status, event.reason) for event in terminals] == [
+                (status, reason)
+            ]
+            assert isinstance(events[-1], Drained)
+            assert runtime.consumed_samples == tail_samples
+            if status == "completed":
+                audio = [
+                    event
+                    for event in events
+                    if isinstance(event, (AudioDelta, AudioFinished, ResponseFinished))
+                ]
+                assert [type(event) for event in audio] == [
+                    AudioDelta,
+                    AudioFinished,
+                    ResponseFinished,
+                ]
+            else:
+                pass
+        finally:
+            await runtime.close("client_closed")
+
+    asyncio.run(asyncio.wait_for(run(), WAIT_S))
+
+
+@pytest.mark.parametrize(
+    "released, has_tools, pending_call",
+    [(False, False, False), (True, True, False), (True, False, True)],
+)
+def test_input_end_does_not_wait_on_a_turn_decision_or_tool_result(
+    released: bool, has_tools: bool, pending_call: bool
+) -> None:
+    async def run() -> None:
+        harness = Harness(Brain(), [WEATHER] if has_tools else None)
+        await harness.open()
+        session = harness.session
+        blocker = session.spawn(asyncio.Event().wait())
+        session.policy.reply = {"released": released, "task": blocker}
+        if pending_call:
+            session.calls["weather"] = asyncio.get_running_loop().create_future()
+        else:
+            pass
+        try:
+            assert await session.process(Unit(0, 0, b"", 0, eos=True)) == 0
+            assert not blocker.done()
+        finally:
+            await session.close()
+        assert blocker.cancelled()
+
+    asyncio.run(asyncio.wait_for(run(), WAIT_S))
+
+
+def test_empty_audio_end_skips_turn_detection() -> None:
+    """Only the real samples in the padded tail should reach the turn policy."""
+
+    async def run() -> None:
+        harness = Harness(Brain())
+        await harness.open()
+        session = harness.session
+        try:
+            with (
+                patch.object(session.policy, "feed", wraps=session.policy.feed) as feed,
+                patch.object(
+                    session, "carry_out", wraps=session.carry_out
+                ) as carry_out,
+            ):
+                tail = Unit(0, 0, bytes(2 * UNIT_SAMPLES), 157)
+                assert await session.process(tail) == 157
+                assert await session.process(Unit(1, 157, b"", 0, eos=True)) == 0
+                feed.assert_called_once()
+                assert len(feed.call_args.args[0]) == 157
+                carry_out.assert_awaited_once()
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_an_unresponsive_reply_fails_drain_and_is_cleaned_up_on_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "sglang_omni.models.sophon_realtime_v2.session.REPLY_DRAIN_TIMEOUT_S", 0.0
+    )
+
+    async def run() -> None:
+        harness = Harness(Brain())
+        await harness.open()
+        session = harness.session
+        blocker = session.spawn(asyncio.Event().wait())
+        session.policy.reply = {"released": True, "task": blocker}
+        try:
+            with pytest.raises(TimeoutError, match="did not finish"):
+                await session.process(Unit(0, 0, b"", 0, eos=True))
+            assert not blocker.done()
+        finally:
+            await session.close()
+        assert blocker.cancelled()
+
+    asyncio.run(asyncio.wait_for(run(), WAIT_S))
+
+
+def test_client_close_interrupts_drain_without_waiting_for_the_timeout() -> None:
+    async def run() -> None:
+        harness = Harness(Brain())
+        await harness.open()
+        session = harness.session
+        blocker = session.spawn(asyncio.Event().wait())
+        session.policy.reply = {"released": True, "task": blocker}
+        drain = asyncio.create_task(session.process(Unit(0, 0, b"", 0, eos=True)))
+        await asyncio.sleep(0)
+        assert not drain.done()
+        await session.close()
+        assert await drain == 0
+        assert blocker.cancelled()
+
+    asyncio.run(asyncio.wait_for(run(), WAIT_S))

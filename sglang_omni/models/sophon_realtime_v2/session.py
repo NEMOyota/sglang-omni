@@ -75,6 +75,7 @@ IMAGE_TTL_S = 10.0
 LONG_UTTERANCE_S = 6.0
 # The longest a verbatim text waits for the reply that is speaking
 SAY_WAIT_S = 30.0
+REPLY_DRAIN_TIMEOUT_S = 120.0
 # The turn policy listens in 20 ms frames
 UNIT_MS = 20
 # A call the thinker decided on takes the turn once the user has been quiet this long, whatever the turn question says (it may take a command such as "stop" for a pause)
@@ -94,6 +95,7 @@ def session_capabilities(
         max_granted_modalities=2,
         native_unit_ms=UNIT_MS,
         tail_policy="pad",
+        separate_audio_eos=True,
         input_modalities=("audio", "image") if sees_pictures else ("audio",),
         voices=voices,
         supports_instruction_updates=True,
@@ -212,14 +214,32 @@ class SophonV2Session(InteractionAdapter):
 
     async def process(self, unit: Unit) -> int:
         if not self.is_closed:
-            pcm = np.frombuffer(unit.pcm, dtype="<i2")[: unit.real_samples]
             self.input_ms += unit.real_samples * 1000 / INPUT_SAMPLE_RATE_HZ
             if unit.images:
                 self.image = unit.images[-1]
                 self.image_ms = self.input_ms
             else:
                 pass
-            await self.carry_out(self.policy.feed(pcm.astype(np.float32) / 32768.0))
+            if unit.real_samples > 0:
+                pcm = np.frombuffer(unit.pcm, dtype="<i2", count=unit.real_samples)
+                await self.carry_out(self.policy.feed(pcm.astype(np.float32) / 32768.0))
+            else:
+                pass
+        else:
+            return unit.real_samples
+        # note (NEMOyota): A reply can still call a tool during drain, so the input pump must not wait for the client's tool result.
+        if not unit.eos or self.tools or self.calls:
+            return unit.real_samples
+        else:
+            task = self.active_reply()
+        if task is None:
+            return unit.real_samples
+        else:
+            _, pending = await asyncio.wait([task], timeout=REPLY_DRAIN_TIMEOUT_S)
+        if pending:
+            raise TimeoutError("Sophon v2 reply did not finish at input end")
+        elif not task.cancelled():
+            task.result()
         else:
             pass
         return unit.real_samples
@@ -587,7 +607,8 @@ class SophonV2Session(InteractionAdapter):
                 pass
             start = time.monotonic()
             while time.monotonic() - start < SAY_WAIT_S and (
-                self.audio_end - time.monotonic() > 0.05 or self.is_replying()
+                self.audio_end - time.monotonic() > 0.05
+                or self.active_reply() is not None
             ):
                 await asyncio.sleep(0.05)
             if generation != self.say_generation or self.is_closed:
@@ -667,14 +688,14 @@ class SophonV2Session(InteractionAdapter):
         finally:
             self.saying = None
 
-    def is_replying(self) -> bool:
+    def active_reply(self) -> asyncio.Task[None] | None:
         """A released reply that is still being said."""
         record = self.policy.reply
         if record is None or not record.get("released"):
-            return False
+            return None
         else:
             task = record.get("task")
-            return isinstance(task, asyncio.Task) and not task.done()
+            return task if isinstance(task, asyncio.Task) and not task.done() else None
 
     async def cancel(self) -> None:
         if self.saying is not None and not self.saying.done():
