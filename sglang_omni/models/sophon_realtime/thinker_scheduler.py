@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable
+from itertools import chain, islice
 
+import torch
+import torch.distributed as dist
+from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from typing_extensions import Unpack
 
@@ -83,18 +87,71 @@ class SophonThinkerScheduler(OmniScheduler):
             return base
         elif base not in self.adder_classes:
             scheduler = self
+            stamp = (
+                torch.empty((), dtype=torch.float64, device="cpu")
+                if self.tp_size > 1
+                else None
+            )
 
             class ThoughtYieldingAdder(base):
-                def add_one_req(self, req, *args, **kwargs):
-                    others = [
-                        *(getattr(self.running_batch, "reqs", None) or []),
-                        *scheduler.waiting_queue,
-                    ]
-                    if thought_waits(req, others, scheduler.thought_yield_s):
-                        # Not admitted in this pass; it stays in the waiting queue.
-                        return AddReqResult.CONTINUE
+                # note (NEMOyota): Separate clocks can put TP ranks on opposite sides of the yield deadline.
+                offered_at_s: float | None = None
+                waiting_priority: tuple[Req, ...] | None = None
+
+                def admission_time_s(self) -> float:
+                    if stamp is None:
+                        return time.monotonic()
+                    elif self.offered_at_s is None:
+                        if scheduler.is_entry_rank:
+                            stamp.fill_(time.monotonic())
+                        else:
+                            pass
+                        dist.broadcast(
+                            stamp,
+                            src=scheduler.tp_group.first_rank,
+                            group=scheduler.tp_cpu_group,
+                        )
+                        self.offered_at_s = stamp.item()
                     else:
-                        return super().add_one_req(req, *args, **kwargs)
+                        pass
+                    return self.offered_at_s
+
+                def add_one_req(
+                    self,
+                    req: Req,
+                    has_chunked_req: bool,
+                    truncation_align_size: int | None,
+                ) -> AddReqResult:
+                    if request_rank(req) == THOUGHT:
+                        # note (NEMOyota): The waiting queue stays fixed during a pass, but preemption can shrink the running batch.
+                        if self.waiting_priority is None:
+                            priority = (
+                                other
+                                for other in scheduler.waiting_queue
+                                if request_rank(other) < THOUGHT
+                            )
+                            self.waiting_priority = tuple(islice(priority, 1))
+                        else:
+                            pass
+                        running = (
+                            self.running_batch.reqs
+                            if self.running_batch is not None
+                            else ()
+                        )
+                        if thought_waits(
+                            req,
+                            chain(self.waiting_priority, running),
+                            scheduler.thought_yield_s,
+                            self.admission_time_s,
+                        ):
+                            return AddReqResult.CONTINUE
+                        else:
+                            pass
+                    else:
+                        pass
+                    return super().add_one_req(
+                        req, has_chunked_req, truncation_align_size
+                    )
 
             self.adder_classes[base] = ThoughtYieldingAdder
         else:

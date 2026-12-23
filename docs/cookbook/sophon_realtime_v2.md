@@ -52,7 +52,7 @@ sgl-omni serve --model-path adventists-ai/Sophon-Realtime-v2-29B --port 8000 --e
 | `fallback`, `barge_ms`, `merge_t` | `1.4`, `450`, `2.0` | Silence that always takes the turn; voice that stops a reply; how soon after the turn was taken the user's voice merges the reply back. |
 | `side_gate` | `false` | With the six-option question: backchannels and side talk neither stop a reply nor get answered, and a reply they cut goes on. |
 | `think_budget`, `lead`, `hold_max`, `end_max` | `1600`, `1.2`, `3.0`, `8.0` | Thought tokens; speech written ahead; the longest waits for the thought. |
-| `thought_yield` | `0.6` | Seconds the thought's prefill lets the turn question and the speaker's first clause go first; `0` admits them together. |
+| `thought_yield` | `0.6` | Seconds the thought's prefill lets the turn question and the speaker's first clause go first; `0` admits them together. When yielding is enabled and `--thinker.tp_size` is greater than 1, rank 0 broadcasts a timestamp so all ranks use the same deadline for admitting the thought. |
 | `tool_thinking` | `false` | `true`: every tool round thinks before it writes its call. `false`: it thinks only when the round without a thought called nothing. |
 | `first_min_words` | `6` | Words the first clause needs before it ends at a clause mark; `2` lets a short acknowledgment ("On it.") be said at once. |
 | `tool_names` | `["delegate"]` | The functions a client may declare as tools. |
